@@ -1,0 +1,9 @@
+{
+  "current_stage": "infrastructure",
+  "executor": "GitHub-hosted runner",
+  "resource_usage": {"model_calls": 0, "input_tokens": null, "output_tokens": null, "external_api_usd": 0},
+  "next_actions": ["Approve a cloud executor for L1-L3", "Attach Drive exchange credentials as GitHub Actions secrets"],
+  "errors": ["L1-L3 and transcription are blocked until approved cloud authorization is available"],
+  "tasks": {},
+  "runs": []
+}
