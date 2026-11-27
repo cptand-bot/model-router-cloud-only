@@ -1,0 +1,38 @@
+name: CLOUD ONLY smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cloud-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore persistent cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/model-router
+          key: model-router-${{ runner.os }}-${{ hashFiles('.github/workflows/cloud-smoke.yml') }}
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Generate synthetic audio and video
+        run: |
+          mkdir -p .cache/model-router results
+          ffmpeg -y -f lavfi -i sine=frequency=440:duration=3 -ar 16000 -ac 1 results/test.wav
+          ffmpeg -y -f lavfi -i color=c=black:s=640x360:d=3 -vf \"drawtext=text='MODEL_ROUTER CLOUD ONLY':fontcolor=white:x=(w-text_w)/2:y=(h-text_h)/2\" -c:v libx264 -pix_fmt yuv420p results/test.mp4
+      - name: Cloud transcription contract
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          result={"mode":"cloud_only","transcription":"blocked_no_approved_cloud_executor","audio":"results/test.wav","video":"results/test.mp4","model_calls":0,"paid_api":False}
+          pathlib.Path('results/cloud_result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: model-router-cloud-smoke
+          path: results/
