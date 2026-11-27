@@ -1,0 +1,28 @@
+name: Project control plane
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - cloud_control_plane/**
+      - .github/workflows/control-plane.yml
+
+permissions:
+  contents: read
+
+jobs:
+  control-plane:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build idempotent project plan
+        run: python cloud_control_plane/control_plane.py
+      - name: Publish state dashboard
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-state-dashboard
+          path: cloud_control_plane/dashboard.*
