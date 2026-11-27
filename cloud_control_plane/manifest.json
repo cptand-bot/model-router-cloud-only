@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "cloud_executor": {"enabled": false, "provider": "approved_codex_cloud_executor"},
+  "budget": {"max_model_calls": 0, "external_api_usd": 0},
+  "tasks": []
+}
