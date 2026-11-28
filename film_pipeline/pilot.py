@@ -199,12 +199,34 @@ def foley(path, starts):
         out.writeframes(samples.tobytes())
 
 
-def deliver(token, folder, path, name, kind):
+def original_score(path):
+    chords = [
+        (8, (55, 82.4, 130.8, 174.6)), (7, (58.3, 87.3, 130.8, 196.0)),
+        (9, (49, 73.4, 116.5, 164.8)), (7, (55, 82.4, 123.5, 185.0)),
+        (8, (43.7, 65.4, 110.0, 155.6)), (8, (49, 73.4, 130.8, 174.6)),
+        (7, (58.3, 87.3, 123.5, 164.8)), (6, (55, 82.4, 130.8, 174.6)),
+    ]
+    with wave.open(str(path), 'wb') as out:
+        out.setparams((1, 2, RATE, SECONDS * RATE, 'NONE', 'not compressed'))
+        for index, (duration, chord) in enumerate(chords):
+            bass, low, mid, high = [math.tau * frequency for frequency in chord]
+            segment = array('h')
+            for sample in range(duration * RATE):
+                t = sample / RATE
+                fade = min(1.0, t * 1.15, (duration - t) * .9)
+                drift = .72 + .28 * math.sin(t * (1.0 + index * .11))
+                body = 5200 * math.sin(bass * t) + 2700 * math.sin(low * t)
+                color = 3200 * math.sin(mid * t) + 1600 * math.sin(high * t)
+                segment.append(round(fade * (body + drift * color)))
+            out.writeframesraw(segment.tobytes())
+
+
+def deliver(token, folder, path, name, kind, *, credit=None):
     existing = get_json(url_with(DRIVE, q=f"'{folder}' in parents and trashed=false and name='{name}'",
                                  fields='files(id)', pageSize=2), token=token).get('files', [])
     if len(existing) > 1:
         raise Stop('Duplicate delivery names in the film folder.')
-    meta = {'name': name, 'description': 'Private review. ' + CREDIT}
+    meta = {'name': name, 'description': ('Private review. ' + credit).strip() if credit else 'Private review.'}
     url = UPLOAD + '/' + ident(existing[0]['id']) if existing else UPLOAD
     if not existing:
         meta['parents'] = [folder]
@@ -259,15 +281,27 @@ def render(token, folder, manifest, config, work):
            '-an','-c:v','libx264','-pix_fmt','yuv420p','-threads',2,'-preset','veryfast',clip)
         concat.append(f"file '{clip}'")
     (work/'concat.txt').write_text('\n'.join(concat)+'\n',encoding='utf-8')
-    (work/'score.mp3').write_bytes(get(MUSIC)[0])
+    print(f'Rendered {len(concat)} approved shots.', flush=True)
+    score_path = work / 'score.mp3'
+    credit = CREDIT
+    try:
+        music, _ = get(MUSIC, headers={'Accept': 'audio/mpeg, */*;q=0.2'})
+        if not (music.startswith(b'ID3') or (len(music) > 2 and music[0] == 255 and music[1] & 224 == 224)):
+            raise Stop('Source did not return MP3 audio.')
+        score_path.write_bytes(music)
+    except Stop as problem:
+        print(f'Licensed score unavailable ({problem}); using original cloud score.', flush=True)
+        score_path = work / 'score.wav'
+        credit = 'Original instrumental score and sound effects generated for Razlomy Vremeni.'
+        original_score(score_path)
     foley(work/'foley.wav', starts)
     mix = (f'[1:a]atempo={speed:.8f},aresample=48000,aformat=channel_layouts=stereo,volume=-1.5dB,apad,atrim=duration=60[v];'
            '[2:a]aresample=48000,aformat=channel_layouts=stereo,volume=-24dB,afade=t=in:d=1,afade=t=out:st=56:d=3[m];'
            '[3:a]aformat=channel_layouts=stereo[f];[v][m][f]amix=inputs=3:duration=first:normalize=0,alimiter=limit=0.89:level=false[a]')
-    ff(work,'-f','concat','-safe',1,'-i','concat.txt','-i','voice.mp3','-i','score.mp3','-i','foley.wav','-filter_complex',mix,
+    ff(work,'-f','concat','-safe',1,'-i','concat.txt','-i','voice.mp3','-i',score_path.name,'-i','foley.wav','-filter_complex',mix,
        '-vf',"subtitles=checked.srt:force_style='FontName=DejaVu Sans,Fontsize=15,Outline=1,Shadow=0,MarginV=5'",
        '-map','0:v:0','-map','[a]','-c:v','libx264','-threads',2,'-preset','fast','-crf',20,'-c:a','aac','-b:a','192k',
-       '-metadata','comment='+CREDIT,'-movflags','+faststart','-t',SECONDS,'preview.mp4')
+       '-metadata','comment='+credit,'-movflags','+faststart','-t',SECONDS,'preview.mp4')
     result = probe(work/'preview.mp4')
     length = float(result['format']['duration'])
     streams = {item['codec_type']:item for item in result['streams']}
@@ -277,12 +311,14 @@ def render(token, folder, manifest, config, work):
     command(['ffmpeg','-v','error','-xerror','-i',str(work/'preview.mp4'),'-f','null','-'])
     report = {'duration':length, 'shots':len(shots), 'subtitle_cues':len(subtitles), 'voice_speed':speed,
               'sync':'VoiceGen cue times; word positions within a cue interpolated and need playback review',
-              'sha256':hashlib.sha256((work/'preview.mp4').read_bytes()).hexdigest(), 'music':CREDIT}
+              'sha256':hashlib.sha256((work/'preview.mp4').read_bytes()).hexdigest(), 'music':credit}
     (work/'qa.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     for path,name,kind in [('preview.mp4','first-minute-preview.mp4','video/mp4'),
                            ('checked.srt','first-minute-verified.srt','application/x-subrip'),
-                           ('qa.json','first-minute-qa.json','application/json')]:
-        deliver(token,folder,work/path,name,kind)
+                           ('qa.json','first-minute-qa.json','application/json'),
+                           (score_path.name,'first-minute-music'+score_path.suffix,'audio/mpeg' if score_path.suffix == '.mp3' else 'audio/wav'),
+                           ('foley.wav','first-minute-effects.wav','audio/wav')]:
+        deliver(token,folder,work/path,name,kind,credit=credit)
     print('Verified private review MP4, SRT and QA in Drive.')
 
 
@@ -305,7 +341,13 @@ def self_test():
         assert 'does not match' in str(problem)
     else:
         raise AssertionError('Wrong narration was accepted.')
-    print('Pilot timing self-test: passed')
+    with tempfile.TemporaryDirectory() as tmp:
+        music = Path(tmp) / 'original.wav'
+        original_score(music)
+        with wave.open(str(music), 'rb') as track:
+            assert track.getframerate() == RATE and track.getnframes() == SECONDS * RATE
+            assert any(track.readframes(RATE)), 'Original score is silent.'
+    print('Pilot timing and original score self-tests: passed')
 
 
 def main():
