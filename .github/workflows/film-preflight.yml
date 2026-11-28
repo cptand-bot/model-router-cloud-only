@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/film-preflight.yml
+      - film_pipeline/**
 
 permissions:
   contents: read
@@ -25,6 +26,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify pilot timeline and reject invalid narration
+        run: python3 film_pipeline/pilot.py --self-test
       - name: Verify FFmpeg picture and sound
         run: |
           set -euo pipefail
