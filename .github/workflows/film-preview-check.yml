@@ -14,6 +14,12 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Ensure FFmpeg tools are present
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
       - name: Check the delivered private preview
         env:
           FILM_DRIVE_AUTH: ${{ secrets.FILM_DRIVE_AUTH }}
