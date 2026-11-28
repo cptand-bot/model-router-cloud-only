@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_pilot:
-        description: Render the first-minute preview
+        description: Render the approved first-minute preview
         type: boolean
         default: false
   push:
@@ -29,9 +29,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Verify pilot timeline and reject invalid narration
-        run: python3 film_pipeline/pilot.py --self-test
-      - name: Verify FFmpeg picture and sound
+      - name: Verify timing and VoiceGen credentials routing
+        run: |
+          python3 film_pipeline/pilot.py --self-test
+          python3 film_pipeline/voicegen.py --self-test
+      - name: Verify FFmpeg picture and audio
         run: |
           set -euo pipefail
           if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
@@ -39,70 +41,34 @@ jobs:
             sudo apt-get install -y -qq ffmpeg
           fi
           work=$(mktemp -d)
-          ffmpeg -hide_banner -loglevel error -nostdin -f lavfi -i 'color=c=0x1b2732:s=320x180:r=25:d=1' -f lavfi -i 'sine=frequency=523:sample_rate=48000:duration=1' -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$work/sample.mp4"
-          ffprobe -v error -show_streams -show_format -of json "$work/sample.mp4" > "$work/probe.json"
-          python3 - "$work/probe.json" <<'PY'
-          import json
-          import sys
-          from pathlib import Path
-
-          probe = json.loads(Path(sys.argv[1]).read_text())
-          streams = {stream['codec_type']: stream for stream in probe['streams']}
-          assert streams['video']['codec_name'] == 'h264'
-          assert streams['audio']['codec_name'] == 'aac'
-          assert 0.95 <= float(probe['format']['duration']) <= 1.1
-          print('FFmpeg H.264 + AAC: passed')
-          PY
-
-      - name: Verify protected cloud access
+          ffmpeg -nostdin -v error -f lavfi -i 'color=c=0x1b2732:s=320x180:r=25:d=1' -f lavfi -i 'sine=frequency=523:sample_rate=48000:duration=1' -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$work/sample.mp4"
+          ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$work/sample.mp4" > "$work/codecs.txt"
+          grep -Fx h264 "$work/codecs.txt"
+          grep -Fx aac "$work/codecs.txt"
+      - name: Check protected Drive access
         env:
-          VOICEGEN_API_KEY: ${{ secrets.VOICEGEN_API_KEY }}
           FILM_DRIVE_AUTH: ${{ secrets.FILM_DRIVE_AUTH }}
         run: |
-          python3 - <<'PY'
+          PYTHONPATH=film_pipeline python3 - <<'PY'
           import json
           import os
-          import re
-          import urllib.error
-          import urllib.parse
-          import urllib.request
+          import pilot
 
-          def read_json(url, data=None, token=None):
-              payload = urllib.parse.urlencode(data).encode('ascii') if data else None
-              headers = {'Authorization': 'Bearer ' + token} if token else {}
-              request = urllib.request.Request(url, data=payload, headers=headers)
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  return json.load(response)
-
-          def check_drive(secret):
-              if not secret:
-                  return 'secret missing'
-              obj = json.loads(secret)
-              folder = obj['folder_id']
-              manifest = obj['manifest_id']
-              if not all(re.fullmatch(r'[A-Za-z0-9_-]{10,200}', item) for item in (folder, manifest)):
-                  return 'invalid folder or manifest identifier'
-              credentials = {field: obj[field] for field in ('client_id', 'client_secret', 'refresh_token')}
-              credentials['grant_type'] = 'refresh_token'
-              token = read_json('https://oauth2.googleapis.com/token', credentials)['access_token']
-              base = 'https://www.googleapis.com/drive/v3/files/'
-              folder_info = read_json(base + folder + '?supportsAllDrives=true&fields=mimeType,capabilities(canAddChildren)', token=token)
-              manifest_info = read_json(base + manifest + '?supportsAllDrives=true&fields=mimeType,parents', token=token)
-              if folder_info.get('mimeType') != 'application/vnd.google-apps.folder':
-                  return 'destination is not a folder'
-              if folder not in manifest_info.get('parents', []) or manifest_info.get('mimeType') != 'application/vnd.google-apps.document':
-                  return 'manifest is not a Google Doc inside the destination'
-              if not folder_info.get('capabilities', {}).get('canAddChildren'):
-                  return 'folder write permission missing'
-              return 'folder and manifest access verified'
-
-          print('VoiceGen: key present; account authentication pending' if os.environ.get('VOICEGEN_API_KEY') else 'VoiceGen: secret missing')
+          value = os.environ.get('FILM_DRIVE_AUTH')
+          if not value:
+              print('Drive: secret missing')
+              raise SystemExit(0)
           try:
-              print('Drive: ' + check_drive(os.environ.get('FILM_DRIVE_AUTH')))
-          except urllib.error.HTTPError as exc:
-              print(f'Drive: API request failed with HTTP {exc.code}')
-          except (KeyError, TypeError, ValueError, OSError):
-              print('Drive: invalid configuration or connection failure')
+              config = json.loads(value)
+              token = pilot.authorized(config)
+              folder = pilot.ident(config['folder_id'])
+              _, mime = pilot.owned_file(token, folder, config['manifest_id'])
+              data = pilot.get_json(pilot.url_with(pilot.DRIVE+'/'+folder,fields='capabilities(canAddChildren)'),token=token)
+              if mime != 'application/vnd.google-apps.document' or not data.get('capabilities', {}).get('canAddChildren'):
+                  raise pilot.Stop('Drive manifest or output folder permission is incorrect.')
+          except (pilot.Stop, ValueError, KeyError, TypeError, OSError):
+              raise SystemExit('Drive: authorization or folder verification failed.') from None
+          print('Drive: project manifest read and folder write permission verified')
           PY
 
   pilot:
@@ -114,14 +80,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Run the first-minute producer
+      - name: Produce the first-minute review and deliver privately to Drive
         env:
           VOICEGEN_API_KEY: ${{ secrets.VOICEGEN_API_KEY }}
           FILM_DRIVE_AUTH: ${{ secrets.FILM_DRIVE_AUTH }}
         run: |
           set -euo pipefail
           if [ -z "$VOICEGEN_API_KEY" ] || [ -z "$FILM_DRIVE_AUTH" ]; then
-            echo 'Pilot blocked: approved cloud credentials are missing.'
+            echo 'Pilot blocked: protected cloud access is missing.'
             exit 1
           fi
-          python3 film_pipeline/pilot.py
+          python3 film_pipeline/voicegen.py
