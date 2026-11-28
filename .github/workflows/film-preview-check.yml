@@ -77,21 +77,31 @@ jobs:
               voice.write_bytes(pilot.get(pilot.url_with(voice_url, alt='media'), token=token)[0])
               cues = pilot.load_srt(project_file('first-minute-voice-original.srt').decode('utf-8-sig'))
               speed, starts, lengths = pilot.timing(review['shots'], review['narration'], cues, float(pilot.probe(voice)['format']['duration']))
-              reference = speech_signal(voice, f'atempo={speed:.8f}')
-              mix = speech_signal(preview)
+              def envelope(signal):
+                  block = sample_rate // 100
+                  return [math.sqrt(sum(x*x for x in signal[i:i+block])/block) for i in range(0,len(signal)-block+1,block)]
+
+              reference = envelope(speech_signal(voice, f'atempo={speed:.8f}'))
+              mix = envelope(speech_signal(preview))
+              alignment_ok = True
               for second in (3, 15, 33, 49):
-                  indexes = range(second*sample_rate, (second+1)*sample_rate, 4)
-                  reference_energy = sum(reference[i]**2 for i in indexes)
+                  start = second * 100
+                  expected = reference[start:start+150]
+                  mean = sum(expected)/len(expected)
+                  expected = [x-mean for x in expected]
+                  power = sum(x*x for x in expected)
                   matches = []
-                  for lag in range(-240, 241, 2):
-                      energy = sum(mix[i+lag]**2 for i in indexes)
-                      if energy and reference_energy:
-                          correlation = sum(reference[i]*mix[i+lag] for i in indexes) / math.sqrt(energy*reference_energy)
+                  for lag in range(-12, 13):
+                      observed = mix[start+lag:start+lag+len(expected)]
+                      mean = sum(observed)/len(observed)
+                      observed = [x-mean for x in observed]
+                      energy = sum(x*x for x in observed)
+                      if energy and power:
+                          correlation = sum(x*y for x,y in zip(expected,observed)) / math.sqrt(energy*power)
                           matches.append((correlation,lag))
-                  correlation, lag = max(matches)
-                  print(f'Voice alignment at {second}s: {lag*1000/sample_rate:+.0f} ms, correlation {correlation:.2f}', flush=True)
-                  if correlation < .70 or abs(lag) > sample_rate*.04:
-                      raise pilot.Stop('A mixed audio sample failed the voice alignment check.')
+                  correlation, lag = max(matches, default=(0,0))
+                  print(f'Voice envelope alignment at {second}s: {lag*10:+d} ms, correlation {correlation:.2f}', flush=True)
+                  alignment_ok = alignment_ok and correlation >= .70 and abs(lag) <= 4
               check = subprocess.run(['ffmpeg','-hide_banner','-nostats','-xerror','-i',str(preview),'-vf','blackdetect=d=0.12:pix_th=0.10','-af','ebur128=peak=true','-f','null','-'],capture_output=True,check=True,text=True,timeout=60)
               loudness = re.findall(r'I: *(-?[0-9.]+) +LUFS', check.stderr)
               black = len(re.findall(r'black_start:', check.stderr))
@@ -100,4 +110,6 @@ jobs:
               pilot.ff(work,'-i',preview.name,'-vf',f"select='{frames}',scale=320:180,tile=4x6:padding=3:margin=3",'-frames:v',1,'-q:v',3,'contact.jpg')
               pilot.deliver(token,folder,work/'contact.jpg','first-minute-contact-sheet.jpg','image/jpeg')
           print('Private contact sheet saved with all 24 shot midpoints.')
+          if not alignment_ok:
+              raise pilot.Stop('A mixed audio sample failed the voice-envelope alignment check.')
           PY
