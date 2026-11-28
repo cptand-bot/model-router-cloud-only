@@ -139,7 +139,8 @@ def timing(shot_list, text, cues, duration):
         locations.extend((start + (end - start) * n / len(group)) / 1000 for n in range(len(group)))
     if tokens != words(text):
         raise Stop('The provided SRT does not match the approved narration.')
-    speed = max(1.0, duration / 59)
+    voice_window = SECONDS - .25
+    speed = max(1.0, duration / voice_window)
     if speed > 1.12 or cues[-1][1] / 1000 > duration + .2:
         raise Stop('Narration could not be fitted safely to the first minute.')
     positions = []
@@ -290,6 +291,13 @@ def self_test():
     cues = load_srt(source)
     planned = [{'anchor':'Начало'},{'anchor':'Финал'}]
     assert timing(planned,'Начало. Финал.',cues,4) == (1.0,[0,50],[50,1450])
+    assert timing(planned, 'Начало. Финал.', cues, 66.72)[0] <= 1.12
+    try:
+        timing(planned, 'Начало. Финал.', cues, 67.5)
+    except Stop as problem:
+        assert 'could not be fitted' in str(problem)
+    else:
+        raise AssertionError('Narration beyond the safe tempo limit was accepted.')
     assert timestring(2000) == '00:00:02,000'
     try:
         timing(planned,'Посторонний текст',cues,4)
