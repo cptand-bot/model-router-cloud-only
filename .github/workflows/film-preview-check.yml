@@ -1,0 +1,97 @@
+name: Verify first-minute preview
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  playback-check:
+    if: github.repository == 'cptand-bot/model-router-cloud-only' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the delivered private preview
+        env:
+          FILM_DRIVE_AUTH: ${{ secrets.FILM_DRIVE_AUTH }}
+        run: |
+          PYTHONPATH=film_pipeline python3 - <<'PY'
+          from array import array
+          import hashlib
+          import json
+          import math
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import tempfile
+          import pilot
+
+          config = json.loads(os.environ['FILM_DRIVE_AUTH'])
+          token = pilot.authorized(config)
+          folder = pilot.ident(config['folder_id'])
+
+          def project_file(name):
+              query = f"'{folder}' in parents and trashed=false and name='{name}'"
+              files = pilot.get_json(pilot.url_with(pilot.DRIVE, q=query, fields='files(id,shared)'), token=token)['files']
+              if len(files) != 1 or files[0].get('shared') is not False:
+                  raise pilot.Stop('Expected exactly one private preview input.')
+              url, _ = pilot.owned_file(token, folder, files[0]['id'])
+              return pilot.get(pilot.url_with(url, alt='media'), token=token)[0]
+
+          manifest_url, _ = pilot.owned_file(token, folder, config['manifest_id'])
+          manifest_data, _ = pilot.get(pilot.url_with(manifest_url+'/export', mimeType='text/plain'), token=token)
+          review = json.loads(manifest_data.decode('utf-8-sig'))['review_scope']
+          qa = json.loads(project_file('first-minute-qa.json'))
+          contents = project_file('first-minute-preview.mp4')
+          if hashlib.sha256(contents).hexdigest() != qa['sha256']:
+              raise pilot.Stop('The Drive file no longer matches the rendered preview.')
+          print('Private Drive MP4 matches the verified render.', flush=True)
+
+          sample_rate = 2000
+
+          def speech_signal(path, filter=None):
+              args = ['ffmpeg','-v','error','-i',str(path)]
+              if filter:
+                  args += ['-af',filter]
+              samples = array('h')
+              samples.frombytes(pilot.command(args+['-vn','-ar',str(sample_rate),'-ac','1','-f','s16le','-']))
+              return samples
+
+          with tempfile.TemporaryDirectory() as folder_path:
+              work = Path(folder_path)
+              preview = work/'preview.mp4'
+              preview.write_bytes(contents)
+              job = json.loads(project_file('first-minute-voice-job.json'))
+              voice_url, _ = pilot.owned_file(token, folder, job['audio_id'])
+              voice = work/'voice'
+              voice.write_bytes(pilot.get(pilot.url_with(voice_url, alt='media'), token=token)[0])
+              cues = pilot.load_srt(project_file('first-minute-voice-original.srt').decode('utf-8-sig'))
+              speed, starts, lengths = pilot.timing(review['shots'], review['narration'], cues, float(pilot.probe(voice)['format']['duration']))
+              reference = speech_signal(voice, f'atempo={speed:.8f}')
+              mix = speech_signal(preview)
+              for second in (3, 15, 33, 49):
+                  indexes = range(second*sample_rate, (second+1)*sample_rate, 4)
+                  reference_energy = sum(reference[i]**2 for i in indexes)
+                  matches = []
+                  for lag in range(-240, 241, 2):
+                      energy = sum(mix[i+lag]**2 for i in indexes)
+                      if energy and reference_energy:
+                          correlation = sum(reference[i]*mix[i+lag] for i in indexes) / math.sqrt(energy*reference_energy)
+                          matches.append((correlation,lag))
+                  correlation, lag = max(matches)
+                  print(f'Voice alignment at {second}s: {lag*1000/sample_rate:+.0f} ms, correlation {correlation:.2f}', flush=True)
+                  if correlation < .70 or abs(lag) > sample_rate*.04:
+                      raise pilot.Stop('A mixed audio sample failed the voice alignment check.')
+              check = subprocess.run(['ffmpeg','-hide_banner','-nostats','-xerror','-i',str(preview),'-vf','blackdetect=d=0.12:pix_th=0.10','-af','ebur128=peak=true','-f','null','-'],capture_output=True,check=True,text=True,timeout=60)
+              loudness = re.findall(r'I: *(-?[0-9.]+) +LUFS', check.stderr)
+              black = len(re.findall(r'black_start:', check.stderr))
+              print(f'Master loudness {loudness[-1]} LUFS, black intervals {black}.', flush=True)
+              frames = '+'.join(f'eq(n,{start+length//2})' for start,length in zip(starts,lengths))
+              pilot.ff(work,'-i',preview.name,'-vf',f"select='{frames}',scale=320:180,tile=4x6:padding=3:margin=3",'-frames:v',1,'-q:v',3,'contact.jpg')
+              pilot.deliver(token,folder,work/'contact.jpg','first-minute-contact-sheet.jpg','image/jpeg')
+          print('Private contact sheet saved with all 24 shot midpoints.')
+          PY
